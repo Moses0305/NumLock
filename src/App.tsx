@@ -80,10 +80,22 @@ export default function App() {
           // Ignore malformed keepalive frames
         }
       };
+      eventSource.onerror = () => {
+        // Fallback to light polling on serverless hosts where SSE is short-lived
+        eventSource?.close();
+        eventSource = null;
+      };
     }
+
+    const pollTimer = setInterval(() => {
+      if (!eventSource) {
+        void fetchInitial();
+      }
+    }, 2500);
 
     return () => {
       active = false;
+      clearInterval(pollTimer);
       eventSource?.close();
     };
   }, []);
