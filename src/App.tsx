@@ -1,0 +1,475 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  createInitialDoorLockState,
+  DoorLockSettings,
+  DoorLockState,
+  KEYPAD_LAYOUT,
+  KeypadKey,
+} from './lib/doorLockEngine';
+import { generateEsp32ArduinoSketch } from './lib/esp32Firmware';
+import { ActiveTab, TopBar } from './components/TopBar';
+import { LockStatusBanner } from './components/LockStatusBanner';
+import { HardwareCircuitStage } from './components/HardwareCircuitStage';
+import { LiveControlsSidebar } from './components/LiveControlsSidebar';
+import { AccessLogView } from './components/AccessLogView';
+import { FirmwareView } from './components/FirmwareView';
+import { SettingsView } from './components/SettingsView';
+
+const VALID_KEY_SET = new Set<string>(KEYPAD_LAYOUT.flat());
+
+interface SerialPortLike {
+  open: (options: { baudRate: number }) => Promise<void>;
+  close: () => Promise<void>;
+  readable: ReadableStream<Uint8Array> | null;
+}
+
+export default function App() {
+  const [state, setState] = useState<DoorLockState>(() =>
+    createInitialDoorLockState()
+  );
+  const [activeTab, setActiveTab] = useState<ActiveTab>('monitor');
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [isBusy, setIsBusy] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  // Web Serial state for reading live ESP32 output over USB
+  const [usbConnected, setUsbConnected] = useState(false);
+  const [usbError, setUsbError] = useState<string | null>(null);
+  const usbPortRef = useRef<SerialPortLike | null>(null);
+  const usbReaderCancelRef = useRef<(() => Promise<void>) | null>(null);
+
+  const usbSupported =
+    typeof navigator !== 'undefined' && 'serial' in navigator;
+
+  // Initial load + live SSE stream subscription
+  useEffect(() => {
+    let active = true;
+    let eventSource: EventSource | null = null;
+
+    const fetchInitial = async () => {
+      try {
+        const res = await fetch('/api/lock/state');
+        if (!res.ok) throw new Error('Failed to load door lock state');
+        const data = (await res.json()) as DoorLockState;
+        if (active) {
+          setState(data);
+          setLoadError(null);
+        }
+      } catch (err) {
+        if (active) {
+          setLoadError(
+            err instanceof Error ? err.message : 'Unable to reach door controller'
+          );
+        }
+      }
+    };
+
+    fetchInitial();
+
+    if (typeof window !== 'undefined' && 'EventSource' in window) {
+      eventSource = new EventSource('/api/lock/stream');
+      eventSource.onmessage = (event) => {
+        try {
+          const parsed = JSON.parse(event.data) as DoorLockState;
+          if (active) {
+            setState(parsed);
+            setNowMs(Date.now());
+            setLoadError(null);
+          }
+        } catch {
+          // Ignore malformed keepalive frames
+        }
+      };
+    }
+
+    return () => {
+      active = false;
+      eventSource?.close();
+    };
+  }, []);
+
+  // Local clock tick for smooth countdown timers
+  useEffect(() => {
+    const interval = setInterval(() => {
+      setNowMs(Date.now());
+    }, 500);
+    return () => clearInterval(interval);
+  }, []);
+
+  const handleSendSerialLine = useCallback(
+    async (line: string): Promise<{ error?: string }> => {
+      try {
+        const res = await fetch('/api/esp32/serial-line', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ line }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          return { error: data?.error || 'Failed to process serial line' };
+        }
+        setState(data as DoorLockState);
+        setNowMs(Date.now());
+        return {};
+      } catch {
+        return { error: 'Network error sending serial line' };
+      }
+    },
+    []
+  );
+
+  const handleDisconnectUsb = useCallback(async () => {
+    try {
+      await usbReaderCancelRef.current?.();
+      await usbPortRef.current?.close();
+    } catch {
+      // Ignore close errors
+    } finally {
+      usbReaderCancelRef.current = null;
+      usbPortRef.current = null;
+      setUsbConnected(false);
+    }
+  }, []);
+
+  const handleConnectUsb = useCallback(async () => {
+    setUsbError(null);
+    if (!usbSupported) {
+      setUsbError('Web Serial is not supported in this browser.');
+      return;
+    }
+
+    try {
+      const navSerial = (navigator as unknown as {
+        serial: { requestPort: () => Promise<SerialPortLike> };
+      }).serial;
+      const port = await navSerial.requestPort();
+      const baudRate = state.customSketch?.parsed.baudRate ?? 115200;
+      await port.open({ baudRate });
+
+      usbPortRef.current = port;
+      setUsbConnected(true);
+
+      if (port.readable) {
+        const decoder = new TextDecoderStream();
+        const pipeClosed = port.readable.pipeTo(
+          decoder.writable as unknown as WritableStream<Uint8Array>
+        );
+        const reader = decoder.readable.getReader();
+
+        usbReaderCancelRef.current = async () => {
+          try {
+            await reader.cancel();
+            await pipeClosed.catch(() => {});
+          } catch {
+            // Ignore cancel errors
+          }
+        };
+
+        let buffer = '';
+        void (async () => {
+          try {
+            while (true) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              if (value) {
+                buffer += value;
+                const lines = buffer.split(/\r?\n/);
+                buffer = lines.pop() ?? '';
+                for (const line of lines) {
+                  if (line.trim().length > 0) {
+                    await handleSendSerialLine(line);
+                  }
+                }
+              }
+            }
+          } catch {
+            // Stream closed
+          } finally {
+            setUsbConnected(false);
+          }
+        })();
+      }
+    } catch (err) {
+      setUsbError(
+        err instanceof Error ? err.message : 'Could not open ESP32 USB serial port'
+      );
+      setUsbConnected(false);
+    }
+  }, [usbSupported, state.customSketch?.parsed.baudRate, handleSendSerialLine]);
+
+  useEffect(() => {
+    return () => {
+      void handleDisconnectUsb();
+    };
+  }, [handleDisconnectUsb]);
+
+  const handleKeypadPress = useCallback(async (key: KeypadKey) => {
+    setIsBusy(true);
+    try {
+      const res = await fetch('/api/lock/keypad', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ key, source: 'Keypad' }),
+      });
+      if (res.ok) {
+        const next = (await res.json()) as DoorLockState;
+        setState(next);
+        setNowMs(Date.now());
+      }
+    } finally {
+      setIsBusy(false);
+    }
+  }, []);
+
+  const handleToggleLock = useCallback(async () => {
+    const action = state.status === 'LOCKED' ? 'UNLOCK' : 'LOCK';
+    setIsBusy(true);
+    try {
+      const res = await fetch('/api/lock/toggle', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action, source: 'Web Console' }),
+      });
+      if (res.ok) {
+        const next = (await res.json()) as DoorLockState;
+        setState(next);
+        setNowMs(Date.now());
+      }
+    } finally {
+      setIsBusy(false);
+    }
+  }, [state.status]);
+
+  const handleSaveSettings = useCallback(
+    async (patch: Partial<DoorLockSettings>): Promise<{ error?: string }> => {
+      setIsBusy(true);
+      try {
+        const res = await fetch('/api/lock/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(patch),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          return { error: data?.error || 'Failed to update settings' };
+        }
+        setState(data as DoorLockState);
+        setNowMs(Date.now());
+        return {};
+      } catch {
+        return { error: 'Network error saving settings' };
+      } finally {
+        setIsBusy(false);
+      }
+    },
+    []
+  );
+
+  const handleSaveCustomSketch = useCallback(
+    async (code: string): Promise<{ error?: string }> => {
+      setIsBusy(true);
+      try {
+        const res = await fetch('/api/sketch/save', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ code }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          return { error: data?.error || 'Failed to save Arduino sketch' };
+        }
+        setState(data as DoorLockState);
+        setNowMs(Date.now());
+        return {};
+      } catch {
+        return { error: 'Network error saving Arduino sketch' };
+      } finally {
+        setIsBusy(false);
+      }
+    },
+    []
+  );
+
+  const handleClearCustomSketch = useCallback(async () => {
+    setIsBusy(true);
+    try {
+      const res = await fetch('/api/sketch/clear', { method: 'POST' });
+      if (res.ok) {
+        const next = (await res.json()) as DoorLockState;
+        setState(next);
+      }
+    } finally {
+      setIsBusy(false);
+    }
+  }, []);
+
+  const handleClearLog = useCallback(async () => {
+    setIsBusy(true);
+    try {
+      const res = await fetch('/api/lock/reset-log', { method: 'POST' });
+      if (res.ok) {
+        const next = (await res.json()) as DoorLockState;
+        setState(next);
+      }
+    } finally {
+      setIsBusy(false);
+    }
+  }, []);
+
+  const handleSimulateEsp32Sync = useCallback(
+    async (targetStatus: 'LOCKED' | 'UNLOCKED') => {
+      setIsBusy(true);
+      try {
+        const res = await fetch('/api/esp32/sync', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            status: targetStatus,
+            detail: `ESP32 hardware synced ${targetStatus} state`,
+          }),
+        });
+        if (res.ok) {
+          const next = (await res.json()) as DoorLockState;
+          setState(next);
+          setNowMs(Date.now());
+        }
+      } finally {
+        setIsBusy(false);
+      }
+    },
+    []
+  );
+
+  // Physical keyboard support for keypad on Live Monitor
+  useEffect(() => {
+    if (activeTab !== 'monitor') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+      let mapped: KeypadKey | null = null;
+      if (e.key === 'Enter') mapped = '#';
+      else if (e.key === 'Backspace') mapped = '*';
+      else if (e.key === 'Escape') mapped = 'C';
+      else {
+        const upper = e.key.toUpperCase();
+        if (VALID_KEY_SET.has(upper)) {
+          mapped = upper as KeypadKey;
+        }
+      }
+
+      if (mapped) {
+        e.preventDefault();
+        void handleKeypadPress(mapped);
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeTab, handleKeypadPress]);
+
+  const handleDownloadSketch = useCallback(() => {
+    const serverUrl =
+      typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
+    const sketchCode =
+      state.customSketch?.code ??
+      generateEsp32ArduinoSketch({
+        serverUrl,
+        pinCode: state.settings.configuredPin,
+        autoLockSeconds: state.settings.autoLockSeconds,
+      });
+    const blob = new Blob([sketchCode], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'esp32_door_lock.ino';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  }, [state.customSketch?.code, state.settings.configuredPin, state.settings.autoLockSeconds]);
+
+  return (
+    <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
+      <TopBar
+        activeTab={activeTab}
+        onSelectTab={setActiveTab}
+        onDownloadSketch={handleDownloadSketch}
+      />
+
+      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8 space-y-6">
+        {loadError && (
+          <div
+            role="alert"
+            className="px-4 py-3 rounded-lg bg-amber-50 border border-amber-200 text-xs font-medium text-amber-800"
+          >
+            {loadError}
+          </div>
+        )}
+
+        <LockStatusBanner
+          state={state}
+          nowMs={nowMs}
+          usbConnected={usbConnected}
+          onToggleLock={handleToggleLock}
+          isBusy={isBusy}
+        />
+
+        {activeTab === 'monitor' && (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+            <div className="lg:col-span-8">
+              <HardwareCircuitStage
+                state={state}
+                onKeypadPress={handleKeypadPress}
+                isBusy={isBusy}
+              />
+            </div>
+            <div className="lg:col-span-4">
+              <LiveControlsSidebar
+                state={state}
+                usbConnected={usbConnected}
+                usbSupported={usbSupported}
+                onConnectUsb={handleConnectUsb}
+                onDisconnectUsb={handleDisconnectUsb}
+                onViewAllLog={() => setActiveTab('log')}
+                onOpenFirmware={() => setActiveTab('firmware')}
+              />
+            </div>
+          </div>
+        )}
+
+        {activeTab === 'log' && (
+          <AccessLogView
+            events={state.events}
+            onClearLog={handleClearLog}
+            isBusy={isBusy}
+          />
+        )}
+
+        {activeTab === 'firmware' && (
+          <FirmwareView
+            state={state}
+            onSaveCustomSketch={handleSaveCustomSketch}
+            onClearCustomSketch={handleClearCustomSketch}
+            onSimulateEsp32Sync={handleSimulateEsp32Sync}
+            onSendSerialLine={handleSendSerialLine}
+            usbConnected={usbConnected}
+            usbSupported={usbSupported}
+            usbError={usbError}
+            onConnectUsb={handleConnectUsb}
+            onDisconnectUsb={handleDisconnectUsb}
+            isBusy={isBusy}
+          />
+        )}
+
+        {activeTab === 'settings' && (
+          <SettingsView
+            settings={state.settings}
+            onSaveSettings={handleSaveSettings}
+            isBusy={isBusy}
+          />
+        )}
+      </main>
+    </div>
+  );
+}

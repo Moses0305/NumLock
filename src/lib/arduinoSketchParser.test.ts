@@ -1,0 +1,73 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  interpretEsp32SerialLine,
+  parseArduinoSketch,
+} from './arduinoSketchParser';
+
+const SAMPLE_SKETCH = `
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include <Keypad.h>
+#include <ESP32Servo.h>
+
+const int redLedPin = 26;
+const int greenLedPin = 25;
+const int servoPin = 16;
+
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+Servo lockServo;
+String correctPIN = "4321";
+
+byte rowPins[4] = {32, 33, 27, 14};
+byte colPins[4] = {19, 18, 5, 17};
+
+void setup() {
+  Serial.begin(115200);
+  lockServo.attach(servoPin);
+  Serial.println("System Ready - Door Locked");
+}
+
+void loop() {
+  if (granted) {
+    Serial.println("Door Unlocked - Welcome!");
+  }
+}
+`;
+
+test('parseArduinoSketch extracts pins, PIN code, I2C address, and baud rate', () => {
+  const parsed = parseArduinoSketch(SAMPLE_SKETCH);
+  assert.equal(parsed.hasSetupAndLoop, true);
+  assert.equal(parsed.detectedPin, '4321');
+  assert.equal(parsed.lcdAddress, '0x27');
+  assert.equal(parsed.servoPin, '16');
+  assert.equal(parsed.redLedPin, '26');
+  assert.equal(parsed.greenLedPin, '25');
+  assert.deepEqual(parsed.rowPins, ['32', '33', '27', '14']);
+  assert.deepEqual(parsed.colPins, ['19', '18', '5', '17']);
+  assert.equal(parsed.usesSerial, true);
+  assert.equal(parsed.baudRate, 115200);
+  assert.equal(parsed.usesWifiHttp, false);
+});
+
+test('interpretEsp32SerialLine distinguishes unlocked, locked, denied, and JSON lines', () => {
+  const unlock = interpretEsp32SerialLine('Door Unlocked - Welcome!');
+  assert.equal(unlock.matched, true);
+  assert.equal(unlock.status, 'UNLOCKED');
+  assert.equal(unlock.action, 'UNLOCKED');
+
+  const lock = interpretEsp32SerialLine('System Ready - Door Locked');
+  assert.equal(lock.matched, true);
+  assert.equal(lock.status, 'LOCKED');
+  assert.equal(lock.action, 'LOCKED');
+
+  const denied = interpretEsp32SerialLine('Wrong PIN entered!');
+  assert.equal(denied.matched, true);
+  assert.equal(denied.status, 'LOCKED');
+  assert.equal(denied.action, 'DENIED');
+
+  const jsonUnlock = interpretEsp32SerialLine('{"status":"UNLOCKED","detail":"Relay open"}');
+  assert.equal(jsonUnlock.matched, true);
+  assert.equal(jsonUnlock.status, 'UNLOCKED');
+  assert.equal(jsonUnlock.detail, 'Relay open');
+});

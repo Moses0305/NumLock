@@ -1,0 +1,6 @@
+{
+  "name": "ESP32 Smart Door Lock Monitor",
+  "description": "Live status monitor, interactive hardware simulator, and Arduino/ESP32 bridge for a keypad, I2C LCD, LED, and servo door lock system.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
