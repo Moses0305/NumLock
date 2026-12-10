@@ -87,7 +87,9 @@ export const LockStatusBanner: React.FC<LockStatusBannerProps> = ({
               )}
               {!isLocked && autoLockSec === null && (
                 <span className="text-sm font-medium text-slate-600">
-                  Manual hold active
+                  {state.lastSource === 'ESP32 Hardware'
+                    ? 'Hardware synced'
+                    : 'Manual hold active'}
                 </span>
               )}
             </div>

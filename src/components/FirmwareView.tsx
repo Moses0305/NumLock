@@ -15,10 +15,14 @@ interface FirmwareViewProps {
   usbConnected: boolean;
   usbSupported: boolean;
   usbError: string | null;
+  baudRate: number;
+  onChangeBaudRate: (baud: number) => void;
   onConnectUsb: () => void;
   onDisconnectUsb: () => void;
   isBusy: boolean;
 }
+
+const BAUD_OPTIONS = [115200, 9600, 57600, 38400, 19200] as const;
 
 export const FirmwareView: React.FC<FirmwareViewProps> = ({
   state,
@@ -29,6 +33,8 @@ export const FirmwareView: React.FC<FirmwareViewProps> = ({
   usbConnected,
   usbSupported,
   usbError,
+  baudRate,
+  onChangeBaudRate,
   onConnectUsb,
   onDisconnectUsb,
   isBusy,
@@ -318,18 +324,37 @@ void reportLockStatus(bool unlocked) {
               </p>
             </div>
             {usbSupported && (
-              <button
-                type="button"
-                onClick={usbConnected ? onDisconnectUsb : onConnectUsb}
-                className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg whitespace-nowrap shrink-0 ${
-                  usbConnected
-                    ? 'bg-rose-600 text-white hover:bg-rose-700'
-                    : 'bg-slate-900 text-white hover:bg-slate-800'
-                }`}
-              >
-                <Usb className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>{usbConnected ? 'Disconnect USB' : 'Connect ESP32 USB'}</span>
-              </button>
+              <div className="flex items-center gap-2 shrink-0">
+                <label htmlFor="firmware-usb-baud" className="sr-only">
+                  USB Serial Baud Rate
+                </label>
+                <select
+                  id="firmware-usb-baud"
+                  data-testid="firmware-baud-select"
+                  disabled={usbConnected}
+                  value={baudRate}
+                  onChange={(e) => onChangeBaudRate(Number(e.target.value))}
+                  className="px-2.5 py-2 rounded-lg border border-slate-300 bg-white text-xs font-mono text-slate-800 disabled:bg-slate-100 disabled:text-slate-500"
+                >
+                  {BAUD_OPTIONS.map((rate) => (
+                    <option key={rate} value={rate}>
+                      {rate} baud
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  onClick={usbConnected ? onDisconnectUsb : onConnectUsb}
+                  className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg whitespace-nowrap shrink-0 ${
+                    usbConnected
+                      ? 'bg-rose-600 text-white hover:bg-rose-700'
+                      : 'bg-slate-900 text-white hover:bg-slate-800'
+                  }`}
+                >
+                  <Usb className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>{usbConnected ? 'Disconnect USB' : 'Connect ESP32 USB'}</span>
+                </button>
+              </div>
             )}
           </div>
 

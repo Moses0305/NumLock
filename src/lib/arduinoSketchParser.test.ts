@@ -50,11 +50,15 @@ test('parseArduinoSketch extracts pins, PIN code, I2C address, and baud rate', (
   assert.equal(parsed.usesWifiHttp, false);
 });
 
-test('interpretEsp32SerialLine distinguishes unlocked, locked, denied, and JSON lines', () => {
+test('interpretEsp32SerialLine distinguishes unlocked, locked, denied, keypad echoes, and JSON lines', () => {
   const unlock = interpretEsp32SerialLine('Door Unlocked - Welcome!');
   assert.equal(unlock.matched, true);
   assert.equal(unlock.status, 'UNLOCKED');
   assert.equal(unlock.action, 'UNLOCKED');
+
+  const granted = interpretEsp32SerialLine('Access Granted');
+  assert.equal(granted.matched, true);
+  assert.equal(granted.status, 'UNLOCKED');
 
   const lock = interpretEsp32SerialLine('System Ready - Door Locked');
   assert.equal(lock.matched, true);
@@ -65,6 +69,10 @@ test('interpretEsp32SerialLine distinguishes unlocked, locked, denied, and JSON 
   assert.equal(denied.matched, true);
   assert.equal(denied.status, 'LOCKED');
   assert.equal(denied.action, 'DENIED');
+
+  const keyEcho = interpretEsp32SerialLine('Key pressed: 4');
+  assert.equal(keyEcho.matched, false);
+  assert.equal(keyEcho.keypadChar, '4');
 
   const jsonUnlock = interpretEsp32SerialLine('{"status":"UNLOCKED","detail":"Relay open"}');
   assert.equal(jsonUnlock.matched, true);

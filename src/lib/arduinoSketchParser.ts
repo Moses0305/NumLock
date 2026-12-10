@@ -1,4 +1,4 @@
-import { EventAction, LockStatus } from './doorLockEngine';
+import { EventAction, KeypadKey, KEYPAD_LAYOUT, LockStatus } from './doorLockEngine';
 
 export interface ParsedSketchConfig {
   hasSetupAndLoop: boolean;
@@ -23,16 +23,29 @@ export interface SerialLineInterpretation {
   action?: EventAction;
   lcdLine1?: string;
   lcdLine2?: string;
+  keypadChar?: KeypadKey;
   detail: string;
 }
+
+const VALID_KEYPAD_CHARS = new Set<string>(KEYPAD_LAYOUT.flat());
 
 const DEFAULT_UNLOCK_KEYWORDS = [
   'unlocked',
   'door open',
+  'door opened',
+  'open door',
+  'lock open',
   'access granted',
+  'granted',
   'welcome',
   'pin correct',
+  'correct pin',
   'valid pin',
+  'pin accepted',
+  'authorized',
+  'servo: 90',
+  'servo 90',
+  'servo: 180',
 ];
 
 const DEFAULT_LOCK_KEYWORDS = [
@@ -40,16 +53,24 @@ const DEFAULT_LOCK_KEYWORDS = [
   'door closed',
   'auto-lock',
   'auto lock',
+  'relocked',
+  'relock',
   'enter pin',
   'system ready',
+  'locking',
+  'servo: 0',
+  'servo 0',
 ];
 
 const DEFAULT_DENIED_KEYWORDS = [
   'wrong pin',
   'invalid pin',
+  'wrong password',
+  'invalid password',
   'access denied',
   'incorrect',
   'denied',
+  'try again',
 ];
 
 function uniqueStrings(items: string[]): string[] {
@@ -143,7 +164,8 @@ export function parseArduinoSketch(code: string): ParsedSketchConfig {
       low.includes('unlock') ||
       low.includes('granted') ||
       low.includes('door open') ||
-      low.includes('welcome')
+      low.includes('welcome') ||
+      low.includes('authorized')
     );
   });
 
@@ -259,6 +281,27 @@ export function interpretEsp32SerialLine(
       lcdLine1: 'Enter PIN:',
       lcdLine2: '',
       detail: `ESP32: ${clean}`,
+    };
+  }
+
+  // Check keypad digit/character echoes (e.g. "Key: 1", "Key pressed: *", or single digit "4")
+  const keyMatch = clean.match(/^(?:key(?:\s+pressed)?|pressed|digit)\s*[:=]\s*([0-9A-D*#])$/i);
+  if (keyMatch?.[1]) {
+    const ch = keyMatch[1].toUpperCase();
+    if (VALID_KEYPAD_CHARS.has(ch)) {
+      return {
+        matched: false,
+        keypadChar: ch as KeypadKey,
+        detail: `ESP32 Keypad: ${ch}`,
+      };
+    }
+  }
+
+  if (clean.length === 1 && VALID_KEYPAD_CHARS.has(clean.toUpperCase())) {
+    return {
+      matched: false,
+      keypadChar: clean.toUpperCase() as KeypadKey,
+      detail: `ESP32 Keypad: ${clean.toUpperCase()}`,
     };
   }
 

@@ -3,6 +3,8 @@ import { DoorLockState, KEYPAD_LAYOUT, KeypadKey } from '../lib/doorLockEngine';
 
 interface HardwareCircuitStageProps {
   state: DoorLockState;
+  usbConnected?: boolean;
+  baudRate?: number;
   onKeypadPress: (key: KeypadKey) => void;
   isBusy: boolean;
 }
@@ -28,11 +30,20 @@ const KEY_ACCESSIBLE_NAMES: Record<KeypadKey, string> = {
 
 export const HardwareCircuitStage: React.FC<HardwareCircuitStageProps> = ({
   state,
+  usbConnected = false,
+  baudRate = 115200,
   onKeypadPress,
   isBusy,
 }) => {
   const isLocked = state.status === 'LOCKED';
   const backlightOn = state.settings.lcdBacklight;
+  const parsed = state.customSketch?.parsed ?? null;
+  const lcdAddr = parsed?.lcdAddress ?? '0x27';
+  const servoPin = parsed?.servoPin ?? '16';
+  const greenPin = parsed?.greenLedPin ?? '25';
+  const redPin = parsed?.redLedPin ?? '26';
+  const rowLabel = parsed?.rowPins.length ? parsed.rowPins.join(',') : '32,33,27,14';
+  const colLabel = parsed?.colPins.length ? parsed.colPins.join(',') : '19,18,5,17';
 
   return (
     <section
@@ -46,13 +57,21 @@ export const HardwareCircuitStage: React.FC<HardwareCircuitStageProps> = ({
             Hardware Circuit Twin
           </h2>
           <p className="text-xs text-slate-400 mt-0.5">
-            Click keys on the 4x4 keypad (default PIN: 1234, press # to enter) or use your keyboard
+            {usbConnected
+              ? `Live USB mirror active (${baudRate} baud) — physical hardware actions reflect automatically`
+              : `Click keys on the 4x4 keypad (PIN: ${state.settings.configuredPin}, press # to enter) or connect via USB`}
           </p>
         </div>
-        <div className="flex items-center gap-2 text-xs font-mono tabular-nums text-slate-300">
-          <span>I2C 0x27</span>
+        <div className="flex flex-wrap items-center gap-2 text-xs font-mono tabular-nums text-slate-300">
+          {usbConnected && (
+            <>
+              <span className="text-emerald-400 font-semibold">USB {baudRate}</span>
+              <span className="text-slate-600" aria-hidden="true">·</span>
+            </>
+          )}
+          <span>I2C {lcdAddr}</span>
           <span className="text-slate-600" aria-hidden="true">·</span>
-          <span>Servo PWM GPIO 16: {state.servoAngle}°</span>
+          <span>Servo PWM GPIO {servoPin}: {state.servoAngle}°</span>
         </div>
       </div>
 
@@ -114,7 +133,7 @@ export const HardwareCircuitStage: React.FC<HardwareCircuitStageProps> = ({
                 >
                   Green: {state.greenLedOn ? 'ON' : 'OFF'}
                 </div>
-                <div className="text-[11px] font-mono text-slate-500">GPIO 25</div>
+                <div className="text-[11px] font-mono text-slate-500">GPIO {greenPin}</div>
               </div>
             </div>
 
@@ -163,7 +182,7 @@ export const HardwareCircuitStage: React.FC<HardwareCircuitStageProps> = ({
                 >
                   Red: {state.redLedOn ? 'ON' : 'OFF'}
                 </div>
-                <div className="text-[11px] font-mono text-slate-500">GPIO 26</div>
+                <div className="text-[11px] font-mono text-slate-500">GPIO {redPin}</div>
               </div>
             </div>
           </div>
@@ -284,7 +303,7 @@ export const HardwareCircuitStage: React.FC<HardwareCircuitStageProps> = ({
                 ))}
               </div>
               <div className="mt-1 text-[11px] font-mono text-slate-400">
-                Rows: GPIO 32,33,27,14 · Cols: GPIO 19,18,5,17
+                Rows: GPIO {rowLabel} · Cols: GPIO {colLabel}
               </div>
             </div>
           </div>
@@ -293,7 +312,7 @@ export const HardwareCircuitStage: React.FC<HardwareCircuitStageProps> = ({
         {/* BOTTOM-RIGHT: SG90 Micro Servo Motor */}
         <div className="md:col-span-5 flex flex-col items-center justify-center bg-[#1B1E24] border border-white/10 rounded-lg p-4">
           <div className="text-xs font-medium text-slate-400 self-start mb-1">
-            SG90 Deadbolt Servo (GPIO 16)
+            SG90 Deadbolt Servo (GPIO {servoPin})
           </div>
 
           <div className="relative flex items-center justify-center py-2">
