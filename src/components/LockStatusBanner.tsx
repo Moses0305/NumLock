@@ -10,6 +10,7 @@ interface LockStatusBannerProps {
   state: DoorLockState;
   nowMs: number;
   usbConnected: boolean;
+  usbDeviceName?: string | null;
   onToggleLock: () => void;
   isBusy: boolean;
 }
@@ -18,6 +19,7 @@ export const LockStatusBanner: React.FC<LockStatusBannerProps> = ({
   state,
   nowMs,
   usbConnected,
+  usbDeviceName = null,
   onToggleLock,
   isBusy,
 }) => {
@@ -159,10 +161,10 @@ export const LockStatusBanner: React.FC<LockStatusBannerProps> = ({
 
         <div className="px-4 sm:px-5 py-3 border-l border-slate-200 lg:border-l-0">
           <div className="text-[11px] sm:text-xs font-medium text-slate-500">Monitor Link</div>
-          <div className="mt-1 text-xs sm:text-sm font-mono tabular-nums text-slate-900">
+          <div className="mt-1 text-xs sm:text-sm font-mono tabular-nums text-slate-900 truncate">
             {hardwareOnline ? (
               <span className="font-semibold text-emerald-700">
-                {usbConnected ? 'USB Serial Live' : 'ESP32 Linked'}
+                {usbConnected ? (usbDeviceName ?? 'USB Serial Live') : 'ESP32 Linked'}
               </span>
             ) : (
               <span className="text-slate-600">

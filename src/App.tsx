@@ -6,8 +6,13 @@ import {
   handleKeypadPress as applyKeypadPressLocal,
   KEYPAD_LAYOUT,
   KeypadKey,
+  tickTimers,
 } from './lib/doorLockEngine';
-import { interpretEsp32SerialLine } from './lib/arduinoSketchParser';
+import {
+  describeUsbDevice,
+  interpretEsp32SerialLine,
+  parseArduinoSketch,
+} from './lib/arduinoSketchParser';
 import { generateEsp32ArduinoSketch } from './lib/esp32Firmware';
 import { ActiveTab, TopBar } from './components/TopBar';
 import { LockStatusBanner } from './components/LockStatusBanner';
@@ -18,6 +23,7 @@ import { FirmwareView } from './components/FirmwareView';
 import { SettingsView } from './components/SettingsView';
 
 const VALID_KEY_SET = new Set<string>(KEYPAD_LAYOUT.flat());
+const SKETCH_STORAGE_KEY = 'numlock_custom_sketch_v1';
 
 export const COMMON_BAUD_RATES = [115200, 9600, 57600, 38400, 19200] as const;
 
@@ -36,10 +42,73 @@ interface NavigatorSerialLike {
   removeEventListener?: (type: string, listener: (e: Event) => void) => void;
 }
 
+function loadSavedSketchCode(): string | null {
+  try {
+    if (typeof window === 'undefined') return null;
+    const raw = window.localStorage.getItem(SKETCH_STORAGE_KEY);
+    return raw && raw.trim().length > 0 ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveSketchCodeLocally(code: string | null): void {
+  try {
+    if (typeof window === 'undefined') return;
+    if (code && code.trim().length > 0) {
+      window.localStorage.setItem(SKETCH_STORAGE_KEY, code);
+    } else {
+      window.localStorage.removeItem(SKETCH_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore localStorage quota/privacy errors
+  }
+}
+
+function applySketchToState(prev: DoorLockState, code: string): DoorLockState {
+  const parsed = parseArduinoSketch(code);
+  const iso = new Date().toISOString();
+  let nextSettings = prev.settings;
+
+  if (parsed.detectedPin && /^\d{4,8}$/.test(parsed.detectedPin)) {
+    nextSettings = {
+      ...nextSettings,
+      configuredPin: parsed.detectedPin,
+    };
+  }
+  if (
+    parsed.detectedAutoLockSeconds !== null &&
+    parsed.detectedAutoLockSeconds >= 1 &&
+    parsed.detectedAutoLockSeconds <= 300
+  ) {
+    nextSettings = {
+      ...nextSettings,
+      autoLockSeconds: parsed.detectedAutoLockSeconds,
+    };
+  }
+
+  return {
+    ...prev,
+    customSketch: {
+      code,
+      updatedAt: iso,
+      parsed,
+    },
+    servoAngle:
+      prev.status === 'UNLOCKED'
+        ? parsed.unlockedServoAngle
+        : parsed.lockedServoAngle,
+    settings: nextSettings,
+    lastUpdatedAt: iso,
+  };
+}
+
 export default function App() {
-  const [state, setState] = useState<DoorLockState>(() =>
-    createInitialDoorLockState()
-  );
+  const [state, setState] = useState<DoorLockState>(() => {
+    const base = createInitialDoorLockState();
+    const localCode = loadSavedSketchCode();
+    return localCode ? applySketchToState(base, localCode) : base;
+  });
   const [activeTab, setActiveTab] = useState<ActiveTab>('monitor');
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [isBusy, setIsBusy] = useState(false);
@@ -47,14 +116,22 @@ export default function App() {
 
   // Web Serial state for reading/writing live ESP32/Arduino output over USB
   const [usbConnected, setUsbConnected] = useState(false);
+  const [usbDeviceName, setUsbDeviceName] = useState<string | null>(null);
   const [usbError, setUsbError] = useState<string | null>(null);
-  const [baudRate, setBaudRate] = useState<number>(115200);
+  const [baudRate, setBaudRate] = useState<number>(() => {
+    const localCode = loadSavedSketchCode();
+    if (localCode) {
+      return parseArduinoSketch(localCode).baudRate ?? 115200;
+    }
+    return 115200;
+  });
   const [manualBaudOverride, setManualBaudOverride] = useState(false);
 
   const usbPortRef = useRef<SerialPortLike | null>(null);
   const usbReaderCancelRef = useRef<(() => Promise<void>) | null>(null);
   const stateRef = useRef<DoorLockState>(state);
   stateRef.current = state;
+  const autoLockSyncPendingRef = useRef(false);
 
   const usbSupported =
     typeof navigator !== 'undefined' && 'serial' in navigator;
@@ -67,9 +144,36 @@ export default function App() {
     }
   }, [state.customSketch?.parsed.baudRate, manualBaudOverride]);
 
-  const handleSelectBaudRate = useCallback((nextBaud: number) => {
-    setManualBaudOverride(true);
-    setBaudRate(nextBaud);
+  const writeUsbCommand = useCallback(async (command: string) => {
+    const port = usbPortRef.current;
+    if (!port?.writable) return;
+    const writer = port.writable.getWriter();
+    try {
+      const encoded = new TextEncoder().encode(`${command}\n`);
+      await writer.write(encoded);
+    } catch {
+      // Ignore write errors if firmware only opens Serial RX or port closed
+    } finally {
+      writer.releaseLock();
+    }
+  }, []);
+
+  // Merge incoming server state without losing locally cached sketch or active newer timers
+  const mergeServerState = useCallback((incoming: DoorLockState) => {
+    const localCode = loadSavedSketchCode();
+    setState((prev) => {
+      let merged = incoming;
+      if (!merged.customSketch && localCode) {
+        merged = applySketchToState(merged, localCode);
+      }
+      const prevTs = Date.parse(prev.lastUpdatedAt) || 0;
+      const nextTs = Date.parse(merged.lastUpdatedAt) || 0;
+      // Avoid overwriting a newer client/USB state with an older cold-start serverless snapshot
+      if (prevTs > nextTs + 500 && prev.events.length >= merged.events.length) {
+        return prev;
+      }
+      return merged;
+    });
   }, []);
 
   // Initial load + live SSE stream subscription
@@ -83,7 +187,15 @@ export default function App() {
         if (!res.ok) throw new Error('Failed to load door lock state');
         const data = (await res.json()) as DoorLockState;
         if (active) {
-          setState(data);
+          const localCode = loadSavedSketchCode();
+          if (!data.customSketch && localCode) {
+            void fetch('/api/sketch/save', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ code: localCode }),
+            }).catch(() => {});
+          }
+          mergeServerState(data);
           setLoadError(null);
         }
       } catch (err) {
@@ -95,7 +207,7 @@ export default function App() {
       }
     };
 
-    fetchInitial();
+    void fetchInitial();
 
     if (typeof window !== 'undefined' && 'EventSource' in window) {
       eventSource = new EventSource('/api/lock/stream');
@@ -103,7 +215,7 @@ export default function App() {
         try {
           const parsed = JSON.parse(event.data) as DoorLockState;
           if (active) {
-            setState(parsed);
+            mergeServerState(parsed);
             setNowMs(Date.now());
             setLoadError(null);
           }
@@ -112,7 +224,6 @@ export default function App() {
         }
       };
       eventSource.onerror = () => {
-        // Fallback to light polling on serverless hosts where SSE is short-lived
         eventSource?.close();
         eventSource = null;
       };
@@ -129,15 +240,54 @@ export default function App() {
       clearInterval(pollTimer);
       eventSource?.close();
     };
-  }, []);
+  }, [mergeServerState]);
 
-  // Local clock tick for smooth countdown timers
+  // Client-side clock tick + exact-second auto-lock execution (works both locally and on serverless hosts)
   useEffect(() => {
     const interval = setInterval(() => {
-      setNowMs(Date.now());
+      const now = Date.now();
+      setNowMs(now);
+
+      const current = stateRef.current;
+      const shouldTick =
+        (current.status === 'UNLOCKED' && current.unlockExpiresAtMs !== null) ||
+        current.lockoutUntilMs !== null;
+
+      if (!shouldTick) {
+        autoLockSyncPendingRef.current = false;
+        return;
+      }
+
+      const ticked = tickTimers(current, now);
+      if (ticked !== current) {
+        const autoLockedJustNow =
+          current.status === 'UNLOCKED' && ticked.status === 'LOCKED';
+        setState(ticked);
+
+        if (autoLockedJustNow && !autoLockSyncPendingRef.current) {
+          autoLockSyncPendingRef.current = true;
+          if (usbPortRef.current?.writable) {
+            void writeUsbCommand('LOCK');
+          }
+          void fetch('/api/lock/state')
+            .then(async (res) => {
+              if (res.ok) {
+                const serverNext = (await res.json()) as DoorLockState;
+                if (serverNext.status === 'LOCKED') {
+                  mergeServerState(serverNext);
+                }
+              }
+            })
+            .catch(() => {})
+            .finally(() => {
+              autoLockSyncPendingRef.current = false;
+            });
+        }
+      }
     }, 500);
+
     return () => clearInterval(interval);
-  }, []);
+  }, [mergeServerState, writeUsbCommand]);
 
   const applyOptimisticSerialLine = useCallback((rawLine: string) => {
     const cleanLine = rawLine.trim().slice(0, 200);
@@ -159,18 +309,21 @@ export default function App() {
 
     setState((prev) => {
       const nextSerialLog = [serialEntry, ...prev.serialLog].slice(0, 40);
+      const nextSettings =
+        interpreted.detectedPin && /^\d{4,8}$/.test(interpreted.detectedPin)
+          ? { ...prev.settings, configuredPin: interpreted.detectedPin }
+          : prev.settings;
+
       if (!interpreted.matched || !interpreted.status) {
         if (interpreted.keypadChar) {
           const afterKey = applyKeypadPressLocal(
-            prev,
+            { ...prev, settings: nextSettings },
             interpreted.keypadChar,
             'ESP32 Hardware',
             now
           );
           return {
             ...afterKey,
-            unlockExpiresAtMs:
-              afterKey.status === 'UNLOCKED' ? null : afterKey.unlockExpiresAtMs,
             esp32Connected: true,
             lastHeartbeatAt: iso,
             serialLog: nextSerialLog,
@@ -178,6 +331,7 @@ export default function App() {
         }
         return {
           ...prev,
+          settings: nextSettings,
           esp32Connected: true,
           lastHeartbeatAt: iso,
           serialLog: nextSerialLog,
@@ -185,18 +339,32 @@ export default function App() {
       }
 
       const isUnlocked = interpreted.status === 'UNLOCKED';
+      const fallbackAngle = isUnlocked
+        ? (prev.customSketch?.parsed.unlockedServoAngle ?? 90)
+        : (prev.customSketch?.parsed.lockedServoAngle ?? 0);
+      const autoLockMs =
+        isUnlocked && nextSettings.autoLockSeconds > 0
+          ? now + nextSettings.autoLockSeconds * 1000
+          : null;
+
       return {
         ...prev,
         status: interpreted.status,
         pinInput: '',
-        redLedOn: !isUnlocked,
-        greenLedOn: isUnlocked,
-        servoAngle: isUnlocked ? 90 : 0,
+        redLedOn: interpreted.redLedOn ?? !isUnlocked,
+        greenLedOn: interpreted.greenLedOn ?? isUnlocked,
+        servoAngle: interpreted.servoAngle ?? fallbackAngle,
         lcdLine1:
           interpreted.lcdLine1 ?? (isUnlocked ? 'Access Granted!' : 'Enter PIN:'),
         lcdLine2:
-          interpreted.lcdLine2 ?? (isUnlocked ? 'Door Unlocked' : ''),
-        unlockExpiresAtMs: null,
+          interpreted.lcdLine2 ??
+          (isUnlocked
+            ? nextSettings.autoLockSeconds > 0
+              ? `Locks in ${nextSettings.autoLockSeconds}s`
+              : 'Door Unlocked'
+            : ''),
+        unlockExpiresAtMs: autoLockMs,
+        settings: nextSettings,
         lastUpdatedAt: iso,
         lastSource: 'ESP32 Hardware',
         esp32Connected: true,
@@ -216,33 +384,25 @@ export default function App() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ line }),
         });
-        const data = await res.json();
+        const contentType = res.headers.get('content-type') || '';
+        const data = contentType.includes('application/json')
+          ? await res.json()
+          : null;
         if (!res.ok) {
           return { error: data?.error || 'Failed to process serial line' };
         }
-        setState(data as DoorLockState);
+        if (data) {
+          mergeServerState(data as DoorLockState);
+        }
         setNowMs(Date.now());
         return {};
       } catch {
-        return { error: 'Network error sending serial line' };
+        // Optimistic serial reflection already applied cleanly
+        return {};
       }
     },
-    [applyOptimisticSerialLine]
+    [applyOptimisticSerialLine, mergeServerState]
   );
-
-  const writeUsbCommand = useCallback(async (command: string) => {
-    const port = usbPortRef.current;
-    if (!port?.writable) return;
-    const writer = port.writable.getWriter();
-    try {
-      const encoded = new TextEncoder().encode(`${command}\n`);
-      await writer.write(encoded);
-    } catch {
-      // Ignore write errors if firmware only opens Serial RX or port closed
-    } finally {
-      writer.releaseLock();
-    }
-  }, []);
 
   const handleDisconnectUsb = useCallback(async () => {
     try {
@@ -254,20 +414,27 @@ export default function App() {
       usbReaderCancelRef.current = null;
       usbPortRef.current = null;
       setUsbConnected(false);
+      setUsbDeviceName(null);
       void fetch('/api/esp32/disconnect', { method: 'POST' }).catch(() => {});
     }
   }, []);
 
   const attachSerialPort = useCallback(
     async (port: SerialPortLike, targetBaudRate: number) => {
-      if (usbPortRef.current) {
+      if (usbPortRef.current && usbPortRef.current !== port) {
         await handleDisconnectUsb();
+      } else if (usbPortRef.current === port) {
+        await usbReaderCancelRef.current?.();
+        try {
+          await port.close();
+        } catch {
+          // Ignore if already closed
+        }
       }
 
       try {
         await port.open({ baudRate: targetBaudRate });
       } catch (err) {
-        // Ignore if port was already open in this tab
         if (!(err instanceof DOMException && err.name === 'InvalidStateError')) {
           throw err;
         }
@@ -275,6 +442,7 @@ export default function App() {
 
       usbPortRef.current = port;
       setUsbConnected(true);
+      setUsbDeviceName(describeUsbDevice(port.getInfo?.()));
       setUsbError(null);
       void fetch('/api/esp32/heartbeat', { method: 'POST' }).catch(() => {});
 
@@ -329,7 +497,6 @@ export default function App() {
                     await handleSendSerialLine(line);
                   }
                 }
-                // Flush Serial.print(...) fragments without trailing newline after 180ms
                 if (buffer.trim().length > 0) {
                   flushTimer = setTimeout(flushRemainingBuffer, 180);
                 }
@@ -339,15 +506,35 @@ export default function App() {
             // Stream closed or USB disconnected
           } finally {
             clearFlushTimer();
-            usbReaderCancelRef.current = null;
-            usbPortRef.current = null;
-            setUsbConnected(false);
-            void fetch('/api/esp32/disconnect', { method: 'POST' }).catch(() => {});
+            if (usbPortRef.current === port) {
+              usbReaderCancelRef.current = null;
+              usbPortRef.current = null;
+              setUsbConnected(false);
+              setUsbDeviceName(null);
+              void fetch('/api/esp32/disconnect', { method: 'POST' }).catch(() => {});
+            }
           }
         })();
       }
     },
     [handleDisconnectUsb, handleSendSerialLine]
+  );
+
+  const handleSelectBaudRate = useCallback(
+    (nextBaud: number) => {
+      setManualBaudOverride(true);
+      setBaudRate(nextBaud);
+      // If USB port is currently open, reopen cleanly at the newly selected baud rate
+      const activePort = usbPortRef.current;
+      if (usbConnected && activePort) {
+        void attachSerialPort(activePort, nextBaud).catch((err) => {
+          setUsbError(
+            err instanceof Error ? err.message : 'Failed to switch USB baud rate'
+          );
+        });
+      }
+    },
+    [usbConnected, attachSerialPort]
   );
 
   const handleConnectUsb = useCallback(async () => {
@@ -364,13 +551,13 @@ export default function App() {
       await attachSerialPort(port, baudRate);
     } catch (err) {
       if (err instanceof DOMException && err.name === 'NotFoundError') {
-        // User cancelled port picker cleanly
         return;
       }
       setUsbError(
         err instanceof Error ? err.message : 'Could not open ESP32 USB serial port'
       );
       setUsbConnected(false);
+      setUsbDeviceName(null);
     }
   }, [usbSupported, baudRate, attachSerialPort]);
 
@@ -389,7 +576,7 @@ export default function App() {
           await attachSerialPort(ports[0], baudRate);
         }
       } catch {
-        // Ignore silent reconnect failure (e.g., port busy in Arduino IDE)
+        // Ignore silent reconnect failure
       }
     };
 
@@ -432,23 +619,33 @@ export default function App() {
     };
   }, [handleDisconnectUsb]);
 
-  const handleKeypadPress = useCallback(async (key: KeypadKey) => {
-    setIsBusy(true);
-    try {
-      const res = await fetch('/api/lock/keypad', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ key, source: 'Keypad' }),
-      });
-      if (res.ok) {
-        const next = (await res.json()) as DoorLockState;
-        setState(next);
-        setNowMs(Date.now());
+  const handleKeypadPress = useCallback(
+    async (key: KeypadKey) => {
+      const now = Date.now();
+      setState((prev) => applyKeypadPressLocal(prev, key, 'Keypad', now));
+      setNowMs(now);
+      if (usbConnected) {
+        void writeUsbCommand(key);
       }
-    } finally {
-      setIsBusy(false);
-    }
-  }, []);
+
+      setIsBusy(true);
+      try {
+        const res = await fetch('/api/lock/keypad', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ key, source: 'Keypad' }),
+        });
+        if (res.ok) {
+          const next = (await res.json()) as DoorLockState;
+          mergeServerState(next);
+          setNowMs(Date.now());
+        }
+      } finally {
+        setIsBusy(false);
+      }
+    },
+    [usbConnected, writeUsbCommand, mergeServerState]
+  );
 
   const handleToggleLock = useCallback(async () => {
     const action = state.status === 'LOCKED' ? 'UNLOCK' : 'LOCK';
@@ -464,13 +661,13 @@ export default function App() {
       });
       if (res.ok) {
         const next = (await res.json()) as DoorLockState;
-        setState(next);
+        mergeServerState(next);
         setNowMs(Date.now());
       }
     } finally {
       setIsBusy(false);
     }
-  }, [state.status, usbConnected, writeUsbCommand]);
+  }, [state.status, usbConnected, writeUsbCommand, mergeServerState]);
 
   const handleSaveSettings = useCallback(
     async (patch: Partial<DoorLockSettings>): Promise<{ error?: string }> => {
@@ -481,11 +678,16 @@ export default function App() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(patch),
         });
-        const data = await res.json();
+        const contentType = res.headers.get('content-type') || '';
+        const data = contentType.includes('application/json')
+          ? await res.json()
+          : null;
         if (!res.ok) {
           return { error: data?.error || 'Failed to update settings' };
         }
-        setState(data as DoorLockState);
+        if (data) {
+          mergeServerState(data as DoorLockState);
+        }
         setNowMs(Date.now());
         return {};
       } catch {
@@ -494,11 +696,25 @@ export default function App() {
         setIsBusy(false);
       }
     },
-    []
+    [mergeServerState]
   );
 
   const handleSaveCustomSketch = useCallback(
     async (code: string): Promise<{ error?: string }> => {
+      if (typeof code !== 'string' || code.trim().length === 0) {
+        return { error: 'Please select a non-empty .ino file or paste your Arduino code first.' };
+      }
+
+      // Immediately parse & persist locally so .ino uploads never fail even offline/serverless
+      const localParsed = parseArduinoSketch(code);
+      saveSketchCodeLocally(code);
+      setState((prev) => applySketchToState(prev, code));
+      if (localParsed.baudRate) {
+        setManualBaudOverride(false);
+        setBaudRate(localParsed.baudRate);
+      }
+      setNowMs(Date.now());
+
       setIsBusy(true);
       try {
         const res = await fetch('/api/sketch/save', {
@@ -506,39 +722,45 @@ export default function App() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ code }),
         });
-        const data = await res.json();
-        if (!res.ok) {
-          return { error: data?.error || 'Failed to save Arduino sketch' };
+        const contentType = res.headers.get('content-type') || '';
+        if (res.ok && contentType.includes('application/json')) {
+          const saved = (await res.json()) as DoorLockState;
+          mergeServerState(saved);
+          if (saved.customSketch?.parsed.baudRate) {
+            setManualBaudOverride(false);
+            setBaudRate(saved.customSketch.parsed.baudRate);
+          }
+          setNowMs(Date.now());
         }
-        const saved = data as DoorLockState;
-        setState(saved);
-        if (saved.customSketch?.parsed.baudRate) {
-          setManualBaudOverride(false);
-          setBaudRate(saved.customSketch.parsed.baudRate);
-        }
-        setNowMs(Date.now());
         return {};
       } catch {
-        return { error: 'Network error saving Arduino sketch' };
+        // Local sketch state is already applied and saved in localStorage
+        return {};
       } finally {
         setIsBusy(false);
       }
     },
-    []
+    [mergeServerState]
   );
 
   const handleClearCustomSketch = useCallback(async () => {
+    saveSketchCodeLocally(null);
+    setState((prev) => ({
+      ...prev,
+      customSketch: null,
+      lastUpdatedAt: new Date().toISOString(),
+    }));
     setIsBusy(true);
     try {
       const res = await fetch('/api/sketch/clear', { method: 'POST' });
       if (res.ok) {
         const next = (await res.json()) as DoorLockState;
-        setState(next);
+        mergeServerState(next);
       }
     } finally {
       setIsBusy(false);
     }
-  }, []);
+  }, [mergeServerState]);
 
   const handleClearLog = useCallback(async () => {
     setIsBusy(true);
@@ -546,12 +768,12 @@ export default function App() {
       const res = await fetch('/api/lock/reset-log', { method: 'POST' });
       if (res.ok) {
         const next = (await res.json()) as DoorLockState;
-        setState(next);
+        mergeServerState(next);
       }
     } finally {
       setIsBusy(false);
     }
-  }, []);
+  }, [mergeServerState]);
 
   const handleSimulateEsp32Sync = useCallback(
     async (targetStatus: 'LOCKED' | 'UNLOCKED') => {
@@ -567,14 +789,14 @@ export default function App() {
         });
         if (res.ok) {
           const next = (await res.json()) as DoorLockState;
-          setState(next);
+          mergeServerState(next);
           setNowMs(Date.now());
         }
       } finally {
         setIsBusy(false);
       }
     },
-    []
+    [mergeServerState]
   );
 
   // Physical keyboard support for keypad on Live Monitor
@@ -648,6 +870,7 @@ export default function App() {
           state={state}
           nowMs={nowMs}
           usbConnected={usbConnected}
+          usbDeviceName={usbDeviceName}
           onToggleLock={handleToggleLock}
           isBusy={isBusy}
         />
@@ -658,6 +881,7 @@ export default function App() {
               <HardwareCircuitStage
                 state={state}
                 usbConnected={usbConnected}
+                usbDeviceName={usbDeviceName}
                 baudRate={baudRate}
                 onKeypadPress={handleKeypadPress}
                 isBusy={isBusy}
@@ -667,6 +891,7 @@ export default function App() {
               <LiveControlsSidebar
                 state={state}
                 usbConnected={usbConnected}
+                usbDeviceName={usbDeviceName}
                 usbSupported={usbSupported}
                 usbError={usbError}
                 baudRate={baudRate}
@@ -696,6 +921,7 @@ export default function App() {
             onSimulateEsp32Sync={handleSimulateEsp32Sync}
             onSendSerialLine={handleSendSerialLine}
             usbConnected={usbConnected}
+            usbDeviceName={usbDeviceName}
             usbSupported={usbSupported}
             usbError={usbError}
             baudRate={baudRate}

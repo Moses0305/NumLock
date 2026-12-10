@@ -4,6 +4,7 @@ import { DoorLockState, KEYPAD_LAYOUT, KeypadKey } from '../lib/doorLockEngine';
 interface HardwareCircuitStageProps {
   state: DoorLockState;
   usbConnected?: boolean;
+  usbDeviceName?: string | null;
   baudRate?: number;
   onKeypadPress: (key: KeypadKey) => void;
   isBusy: boolean;
@@ -31,6 +32,7 @@ const KEY_ACCESSIBLE_NAMES: Record<KeypadKey, string> = {
 export const HardwareCircuitStage: React.FC<HardwareCircuitStageProps> = ({
   state,
   usbConnected = false,
+  usbDeviceName = null,
   baudRate = 115200,
   onKeypadPress,
   isBusy,
@@ -44,6 +46,14 @@ export const HardwareCircuitStage: React.FC<HardwareCircuitStageProps> = ({
   const redPin = parsed?.redLedPin ?? '26';
   const rowLabel = parsed?.rowPins.length ? parsed.rowPins.join(',') : '32,33,27,14';
   const colLabel = parsed?.colPins.length ? parsed.colPins.join(',') : '19,18,5,17';
+  const boardTitle =
+    parsed?.boardType === 'Arduino Uno'
+      ? 'Arduino Uno'
+      : usbDeviceName?.includes('Arduino')
+        ? 'Arduino Uno'
+        : 'ESP32';
+  const boardSubtitle =
+    boardTitle === 'Arduino Uno' ? 'ATmega328P' : 'WROOM-32';
 
   return (
     <section
@@ -58,7 +68,7 @@ export const HardwareCircuitStage: React.FC<HardwareCircuitStageProps> = ({
           </h2>
           <p className="text-xs text-slate-400 mt-0.5">
             {usbConnected
-              ? `Live USB mirror active (${baudRate} baud) — physical hardware actions reflect automatically`
+              ? `Live USB mirror (${usbDeviceName ?? 'Serial'} · ${baudRate} baud) — physical actions reflect automatically`
               : `Click keys on the 4x4 keypad (PIN: ${state.settings.configuredPin}, press # to enter) or connect via USB`}
           </p>
         </div>
@@ -194,10 +204,10 @@ export const HardwareCircuitStage: React.FC<HardwareCircuitStageProps> = ({
             {/* Wi-Fi Antenna Shield */}
             <div className="w-24 h-14 bg-gradient-to-b from-slate-600 to-slate-700 rounded-t-sm border border-slate-500 flex flex-col items-center justify-center">
               <span className="text-[11px] font-mono font-bold text-slate-200 tracking-wider">
-                ESP32
+                {boardTitle}
               </span>
               <span className="text-[9px] font-mono text-slate-300">
-                WROOM-32
+                {boardSubtitle}
               </span>
             </div>
 
@@ -209,7 +219,9 @@ export const HardwareCircuitStage: React.FC<HardwareCircuitStageProps> = ({
                 ))}
               </div>
               <div className="text-center px-1">
-                <div className="text-[10px] font-mono text-slate-400">Arduino</div>
+                <div className="text-[10px] font-mono text-slate-400">
+                  {parsed?.buzzerPin ? `Buzz ${parsed.buzzerPin}` : 'Arduino'}
+                </div>
                 <div
                   className={`mt-1 text-[10px] font-mono font-bold ${
                     isLocked ? 'text-rose-400' : 'text-emerald-400'
@@ -229,7 +241,7 @@ export const HardwareCircuitStage: React.FC<HardwareCircuitStageProps> = ({
             <div className="w-10 h-3 bg-slate-400 rounded-b-sm border border-slate-300" />
           </div>
           <div className="mt-2 text-[11px] font-mono text-slate-400">
-            ESP32 DevKit V1 (30-Pin)
+            {boardTitle === 'Arduino Uno' ? 'Arduino Uno R3' : 'ESP32 DevKit V1 (30-Pin)'}
           </div>
         </div>
 

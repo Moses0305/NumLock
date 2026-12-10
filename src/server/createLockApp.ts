@@ -109,7 +109,7 @@ export function createLockApp(options: { enableBackgroundTimers?: boolean } = {}
   }
 
   const app = express();
-  app.use(express.json());
+  app.use(express.json({ limit: '2mb' }));
 
   app.get('/api/health', (_req, res) => {
     refreshTimers();
@@ -244,13 +244,21 @@ export function createLockApp(options: { enableBackgroundTimers?: boolean } = {}
         : `ESP32 reported ${incomingStatus} state`;
 
     const isUnlocked = incomingStatus === 'UNLOCKED';
+    const defaultAngle = isUnlocked
+      ? (doorState.customSketch?.parsed.unlockedServoAngle ?? 90)
+      : (doorState.customSketch?.parsed.lockedServoAngle ?? 0);
+    const autoLockMs =
+      isUnlocked && doorState.settings.autoLockSeconds > 0
+        ? now + doorState.settings.autoLockSeconds * 1000
+        : null;
+
     const next: DoorLockState = {
       ...doorState,
       status: incomingStatus,
       pinInput: '',
       redLedOn: typeof body.redLedOn === 'boolean' ? body.redLedOn : !isUnlocked,
       greenLedOn: typeof body.greenLedOn === 'boolean' ? body.greenLedOn : isUnlocked,
-      servoAngle: typeof body.servoAngle === 'number' ? body.servoAngle : isUnlocked ? 90 : 0,
+      servoAngle: typeof body.servoAngle === 'number' ? body.servoAngle : defaultAngle,
       lcdLine1:
         typeof body.lcdLine1 === 'string'
           ? body.lcdLine1.slice(0, 16)
@@ -261,12 +269,13 @@ export function createLockApp(options: { enableBackgroundTimers?: boolean } = {}
         typeof body.lcdLine2 === 'string'
           ? body.lcdLine2.slice(0, 16)
           : isUnlocked
-            ? 'Door Unlocked'
+            ? doorState.settings.autoLockSeconds > 0
+              ? `Locks in ${doorState.settings.autoLockSeconds}s`
+              : 'Door Unlocked'
             : '',
       failedAttempts: isUnlocked ? 0 : doorState.failedAttempts,
       lockoutUntilMs: isUnlocked ? null : doorState.lockoutUntilMs,
-      // Hardware drives its own relock timing; do not falsely auto-lock on the web timer
-      unlockExpiresAtMs: null,
+      unlockExpiresAtMs: autoLockMs,
       lastUpdatedAt: iso,
       lastSource: 'ESP32 Hardware',
       esp32Connected: true,
@@ -326,8 +335,18 @@ export function createLockApp(options: { enableBackgroundTimers?: boolean } = {}
     let nextSettings = doorState.settings;
     if (parsed.detectedPin && /^\d{4,8}$/.test(parsed.detectedPin)) {
       nextSettings = {
-        ...doorState.settings,
+        ...nextSettings,
         configuredPin: parsed.detectedPin,
+      };
+    }
+    if (
+      parsed.detectedAutoLockSeconds !== null &&
+      parsed.detectedAutoLockSeconds >= 1 &&
+      parsed.detectedAutoLockSeconds <= 300
+    ) {
+      nextSettings = {
+        ...nextSettings,
+        autoLockSeconds: parsed.detectedAutoLockSeconds,
       };
     }
 
@@ -338,6 +357,10 @@ export function createLockApp(options: { enableBackgroundTimers?: boolean } = {}
         updatedAt: iso,
         parsed,
       },
+      servoAngle:
+        doorState.status === 'UNLOCKED'
+          ? parsed.unlockedServoAngle
+          : parsed.lockedServoAngle,
       settings: nextSettings,
       lastUpdatedAt: iso,
     };
@@ -381,19 +404,21 @@ export function createLockApp(options: { enableBackgroundTimers?: boolean } = {}
     };
 
     const nextSerialLog = [serialEntry, ...doorState.serialLog].slice(0, 40);
+    const nextSettings =
+      interpreted.detectedPin && /^\d{4,8}$/.test(interpreted.detectedPin)
+        ? { ...doorState.settings, configuredPin: interpreted.detectedPin }
+        : doorState.settings;
 
     if (!interpreted.matched || !interpreted.status) {
       if (interpreted.keypadChar) {
         const afterKey = handleKeypadPress(
-          doorState,
+          { ...doorState, settings: nextSettings },
           interpreted.keypadChar,
           'ESP32 Hardware',
           now
         );
         const next: DoorLockState = {
           ...afterKey,
-          unlockExpiresAtMs:
-            afterKey.status === 'UNLOCKED' ? null : afterKey.unlockExpiresAtMs,
           esp32Connected: true,
           lastHeartbeatAt: iso,
           serialLog: nextSerialLog,
@@ -405,6 +430,7 @@ export function createLockApp(options: { enableBackgroundTimers?: boolean } = {}
 
       const next: DoorLockState = {
         ...doorState,
+        settings: nextSettings,
         esp32Connected: true,
         lastHeartbeatAt: iso,
         serialLog: nextSerialLog,
@@ -415,23 +441,37 @@ export function createLockApp(options: { enableBackgroundTimers?: boolean } = {}
     }
 
     const isUnlocked = interpreted.status === 'UNLOCKED';
+    const fallbackAngle = isUnlocked
+      ? (doorState.customSketch?.parsed.unlockedServoAngle ?? 90)
+      : (doorState.customSketch?.parsed.lockedServoAngle ?? 0);
+    const autoLockMs =
+      isUnlocked && nextSettings.autoLockSeconds > 0
+        ? now + nextSettings.autoLockSeconds * 1000
+        : null;
+
     const next: DoorLockState = {
       ...doorState,
       status: interpreted.status,
       pinInput: '',
-      redLedOn: !isUnlocked,
-      greenLedOn: isUnlocked,
-      servoAngle: isUnlocked ? 90 : 0,
+      redLedOn: interpreted.redLedOn ?? !isUnlocked,
+      greenLedOn: interpreted.greenLedOn ?? isUnlocked,
+      servoAngle: interpreted.servoAngle ?? fallbackAngle,
       lcdLine1: interpreted.lcdLine1 ?? (isUnlocked ? 'Access Granted!' : 'Enter PIN:'),
-      lcdLine2: interpreted.lcdLine2 ?? (isUnlocked ? 'Door Unlocked' : ''),
+      lcdLine2:
+        interpreted.lcdLine2 ??
+        (isUnlocked
+          ? nextSettings.autoLockSeconds > 0
+            ? `Locks in ${nextSettings.autoLockSeconds}s`
+            : 'Door Unlocked'
+          : ''),
       failedAttempts: isUnlocked
         ? 0
         : interpreted.action === 'DENIED'
           ? doorState.failedAttempts + 1
           : doorState.failedAttempts,
       lockoutUntilMs: isUnlocked ? null : doorState.lockoutUntilMs,
-      // Keep physical hardware lock/unlock synchronized until hardware sends next state
-      unlockExpiresAtMs: null,
+      unlockExpiresAtMs: autoLockMs,
+      settings: nextSettings,
       lastUpdatedAt: iso,
       lastSource: 'ESP32 Hardware',
       esp32Connected: true,
@@ -453,6 +493,18 @@ export function createLockApp(options: { enableBackgroundTimers?: boolean } = {}
     commitState(next);
     res.json(sanitizePublicState(doorState));
   });
+
+  app.use(
+    (
+      err: unknown,
+      _req: express.Request,
+      res: express.Response,
+      _next: express.NextFunction
+    ) => {
+      const message = err instanceof Error ? err.message : 'Request failed';
+      res.status(500).json({ error: message });
+    }
+  );
 
   return app;
 }

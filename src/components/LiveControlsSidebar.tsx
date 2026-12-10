@@ -5,6 +5,7 @@ import { DoorLockState } from '../lib/doorLockEngine';
 interface LiveControlsSidebarProps {
   state: DoorLockState;
   usbConnected: boolean;
+  usbDeviceName: string | null;
   usbSupported: boolean;
   usbError: string | null;
   baudRate: number;
@@ -30,6 +31,7 @@ const KEY_LEGEND: { keyLabel: string; action: string }[] = [
 export const LiveControlsSidebar: React.FC<LiveControlsSidebarProps> = ({
   state,
   usbConnected,
+  usbDeviceName,
   usbSupported,
   usbError,
   baudRate,
@@ -65,15 +67,19 @@ export const LiveControlsSidebar: React.FC<LiveControlsSidebarProps> = ({
             Sketch:{' '}
             <span className="font-mono font-semibold text-slate-900">
               {state.customSketch
-                ? `Custom (${state.customSketch.parsed.lineCount} lines)`
+                ? `${customParsed?.boardType ?? 'Custom'} (${state.customSketch.parsed.lineCount} lines)`
                 : 'Default Circuit Profile'}
             </span>
           </div>
           {customParsed && (
             <div className="font-mono text-[11px] text-slate-500">
               PIN: {customParsed.detectedPin ?? state.settings.configuredPin} · Servo:{' '}
-              {customParsed.servoPin ?? '16'} · Baud:{' '}
-              {customParsed.baudRate ?? baudRate}
+              {customParsed.servoPin ?? '16'} · Auto-lock: {state.settings.autoLockSeconds}s
+            </div>
+          )}
+          {usbConnected && usbDeviceName && (
+            <div className="font-mono text-[11px] font-medium text-emerald-700">
+              USB: {usbDeviceName} ({baudRate} baud)
             </div>
           )}
         </div>
@@ -87,10 +93,9 @@ export const LiveControlsSidebar: React.FC<LiveControlsSidebarProps> = ({
               <select
                 id="sidebar-usb-baud"
                 data-testid="sidebar-baud-select"
-                disabled={usbConnected}
                 value={baudRate}
                 onChange={(e) => onChangeBaudRate(Number(e.target.value))}
-                className="px-2.5 py-2 rounded-lg border border-slate-300 bg-white text-xs font-mono text-slate-800 disabled:bg-slate-100 disabled:text-slate-500"
+                className="px-2.5 py-2 rounded-lg border border-slate-300 bg-white text-xs font-mono text-slate-800"
               >
                 {BAUD_OPTIONS.map((rate) => (
                   <option key={rate} value={rate}>

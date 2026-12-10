@@ -13,6 +13,7 @@ interface FirmwareViewProps {
   onSimulateEsp32Sync: (status: 'LOCKED' | 'UNLOCKED') => void;
   onSendSerialLine: (line: string) => Promise<{ error?: string }>;
   usbConnected: boolean;
+  usbDeviceName: string | null;
   usbSupported: boolean;
   usbError: string | null;
   baudRate: number;
@@ -31,6 +32,7 @@ export const FirmwareView: React.FC<FirmwareViewProps> = ({
   onSimulateEsp32Sync,
   onSendSerialLine,
   usbConnected,
+  usbDeviceName,
   usbSupported,
   usbError,
   baudRate,
@@ -95,18 +97,42 @@ void reportLockStatus(bool unlocked) {
     }
   };
 
+  const readAndApplySketchFile = async (file: File) => {
+    setSaveError(null);
+    setSaveMessage(null);
+    try {
+      const content = await file.text();
+      if (!content || content.trim().length === 0) {
+        setSaveError(`"${file.name}" is empty. Please choose a non-empty .ino sketch file.`);
+        return;
+      }
+      setDraftCode(content);
+      const res = await onSaveCustomSketch(content);
+      if (res.error) {
+        setSaveError(res.error);
+      } else {
+        setSaveMessage(
+          `Uploaded "${file.name}" and adapted NumLock to your sketch configuration.`
+        );
+        setTimeout(() => setSaveMessage(null), 5000);
+      }
+    } catch {
+      setSaveError(`Could not read "${file.name}". Please copy and paste the code below.`);
+    }
+  };
+
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        setDraftCode(reader.result);
-        setSaveError(null);
-      }
-    };
-    reader.readAsText(file);
+    void readAndApplySketchFile(file);
     e.target.value = '';
+  };
+
+  const handleDropFile = (e: React.DragEvent<HTMLTextAreaElement>) => {
+    const file = e.dataTransfer?.files?.[0];
+    if (!file) return;
+    e.preventDefault();
+    void readAndApplySketchFile(file);
   };
 
   const handleCopySnippet = async () => {
@@ -167,7 +193,7 @@ void reportLockStatus(bool unlocked) {
             <input
               ref={fileInputRef}
               type="file"
-              accept=".ino,.cpp,.c,.txt"
+              accept=".ino,.cpp,.c,.h,.txt,text/plain"
               onChange={handleFileUpload}
               className="hidden"
             />
@@ -206,15 +232,17 @@ void reportLockStatus(bool unlocked) {
               htmlFor="arduino-sketch-input"
               className="block text-xs font-semibold text-slate-700 mb-2"
             >
-              Arduino Sketch Source Code (.ino)
+              Arduino Sketch Source Code (.ino) — paste or drop a file here
             </label>
             <textarea
               id="arduino-sketch-input"
               rows={14}
               value={draftCode}
               onChange={(e) => setDraftCode(e.target.value)}
+              onDrop={handleDropFile}
+              onDragOver={(e) => e.preventDefault()}
               spellCheck={false}
-              placeholder={`// Paste your existing ESP32 / Arduino door lock sketch here...\nvoid setup() {\n  Serial.begin(115200);\n}\nvoid loop() {\n  // Serial.println("Door Unlocked");\n}`}
+              placeholder={`// Paste or drop your existing ESP32 / Arduino .ino file here...\nvoid setup() {\n  Serial.begin(115200);\n}\nvoid loop() {\n  // Serial.println("Door Unlocked");\n}`}
               className="w-full rounded-lg border border-slate-300 bg-[#11151C] text-slate-100 font-mono text-xs leading-relaxed p-4 focus:outline-none focus:ring-2 focus:ring-slate-900 placeholder:text-slate-500"
             />
           </div>
@@ -276,19 +304,22 @@ void reportLockStatus(bool unlocked) {
             className="border-t border-slate-200 bg-slate-50/70 p-5 sm:p-6"
           >
             <h3 className="text-sm font-semibold text-slate-900 mb-3">
-              Detected Configuration from Your Sketch
+              Detected Configuration from Your Sketch ({parsed.boardType})
             </h3>
             <div className="grid grid-cols-2 md:grid-cols-4 gap-4 text-xs">
               <div className="bg-white border border-slate-200 rounded-lg p-3">
-                <div className="text-slate-500">Detected PIN</div>
+                <div className="text-slate-500">Detected PIN & Auto-Lock</div>
                 <div className="mt-1 font-mono font-semibold text-slate-900">
-                  {parsed.detectedPin ?? 'Not hardcoded / external'}
+                  {parsed.detectedPin ?? 'External'} ·{' '}
+                  {parsed.detectedAutoLockSeconds
+                    ? `${parsed.detectedAutoLockSeconds}s`
+                    : `${state.settings.autoLockSeconds}s`}
                 </div>
               </div>
               <div className="bg-white border border-slate-200 rounded-lg p-3">
                 <div className="text-slate-500">Servo & LEDs</div>
                 <div className="mt-1 font-mono font-semibold text-slate-900">
-                  Servo: {parsed.servoPin ?? '—'} · R:{parsed.redLedPin ?? '—'} · G:{parsed.greenLedPin ?? '—'}
+                  Servo: {parsed.servoPin ?? '—'} ({parsed.unlockedServoAngle}°) · R:{parsed.redLedPin ?? '—'} · G:{parsed.greenLedPin ?? '—'}
                 </div>
               </div>
               <div className="bg-white border border-slate-200 rounded-lg p-3">
@@ -298,11 +329,13 @@ void reportLockStatus(bool unlocked) {
                 </div>
               </div>
               <div className="bg-white border border-slate-200 rounded-lg p-3">
-                <div className="text-slate-500">Keypad Pins</div>
+                <div className="text-slate-500">Keypad / Aux Pins</div>
                 <div className="mt-1 font-mono font-semibold text-slate-900 truncate">
                   {parsed.rowPins.length > 0
                     ? `R[${parsed.rowPins.join(',')}] C[${parsed.colPins.join(',')}]`
-                    : 'Not detected'}
+                    : parsed.buzzerPin
+                      ? `Buzzer: ${parsed.buzzerPin}`
+                      : 'Not detected'}
                 </div>
               </div>
             </div>
@@ -320,7 +353,9 @@ void reportLockStatus(bool unlocked) {
                 1. Monitor via USB Cable (Web Serial)
               </h3>
               <p className="text-xs text-slate-500 mt-1">
-                If your ESP32 prints status lines to <span className="font-mono">Serial.println(...)</span>, connect directly over USB with zero code changes.
+                {usbConnected && usbDeviceName
+                  ? `Connected to ${usbDeviceName} at ${baudRate} baud.`
+                  : 'Connect directly over USB to mirror Serial status, PIN digits, and unlock events.'}
               </p>
             </div>
             {usbSupported && (
@@ -331,10 +366,9 @@ void reportLockStatus(bool unlocked) {
                 <select
                   id="firmware-usb-baud"
                   data-testid="firmware-baud-select"
-                  disabled={usbConnected}
                   value={baudRate}
                   onChange={(e) => onChangeBaudRate(Number(e.target.value))}
-                  className="px-2.5 py-2 rounded-lg border border-slate-300 bg-white text-xs font-mono text-slate-800 disabled:bg-slate-100 disabled:text-slate-500"
+                  className="px-2.5 py-2 rounded-lg border border-slate-300 bg-white text-xs font-mono text-slate-800"
                 >
                   {BAUD_OPTIONS.map((rate) => (
                     <option key={rate} value={rate}>
